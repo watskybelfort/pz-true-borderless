@@ -104,11 +104,9 @@ public static class TBNative
     public const long WS_EX_WINDOWEDGE    = 0x00000100L;
     public const long WS_EX_STATICEDGE    = 0x00020000L;
 
-    public const uint SWP_NOACTIVATE     = 0x0010;
     public const uint SWP_FRAMECHANGED   = 0x0020;
     public const uint SWP_SHOWWINDOW     = 0x0040;
     public const uint SWP_NOOWNERZORDER  = 0x0200;
-    public const uint SWP_NOZORDER       = 0x0004;
 
     public const int SW_RESTORE = 9;
 
@@ -422,12 +420,14 @@ function Get-Prefs {
     # the timestamp check a stale request file keeps overriding the settings
     # file forever, so editing the settings appears to do nothing.
     $req = $null
-    if ((Test-Path -LiteralPath $script:RequestFile) -and (Test-Path -LiteralPath $script:PrefsFile)) {
-        $rt = (Get-Item -LiteralPath $script:RequestFile).LastWriteTimeUtc
-        $pt = (Get-Item -LiteralPath $script:PrefsFile).LastWriteTimeUtc
-        if ($rt -ge $pt) { $req = Read-Ini $script:RequestFile }
-    } elseif (Test-Path -LiteralPath $script:RequestFile) {
-        $req = Read-Ini $script:RequestFile
+    if (Test-Path -LiteralPath $script:RequestFile) {
+        $fresh = $true
+        if (Test-Path -LiteralPath $script:PrefsFile) {
+            $rt = (Get-Item -LiteralPath $script:RequestFile).LastWriteTimeUtc
+            $pt = (Get-Item -LiteralPath $script:PrefsFile).LastWriteTimeUtc
+            $fresh = ($rt -ge $pt)
+        }
+        if ($fresh) { $req = Read-Ini $script:RequestFile }
     }
     if ($req -and $req['want']) {
         if (([string]$req['want']).ToLowerInvariant() -eq 'off') { $p.enabled = $false }
@@ -724,6 +724,29 @@ function Get-OptionsValue {
     return $null
 }
 
+# Rewrite just the keys we own in options.ini's lines, leaving every other
+# line untouched. Prepare and Revert differ only in where the wanted values
+# come from, so the replacement itself lives in one place.
+function Update-OptionsKeys {
+    param([string[]] $Lines, [hashtable] $Wanted)
+    $changed = @()
+    $out = New-Object System.Collections.ArrayList
+    foreach ($l in $Lines) {
+        $replaced = $false
+        foreach ($k in $Wanted.Keys) {
+            if ($l -like ($k + '=*')) {
+                $old = $l.Substring($k.Length + 1).Trim()
+                if ($old -ne $Wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $Wanted[$k]) }
+                [void]$out.Add(($k + '=' + $Wanted[$k]))
+                $replaced = $true
+                break
+            }
+        }
+        if (-not $replaced) { [void]$out.Add($l) }
+    }
+    return [pscustomobject]@{ Changed = $changed; Lines = $out.ToArray() }
+}
+
 function Set-BootState {
     # PZ rewrites options.ini when it exits, so editing it under a running
     # game is pointless at best and destructive at worst.
@@ -785,10 +808,9 @@ function Set-BootState {
 
     # In mode "true" the borderless flag must be OFF, or the engine throws
     # away the resolution we are setting here and rebuilds the window from
-    # the primary monitor. See README-TrueBorderless.md.
-    # In mode "true" the engine must render at the overscanned size, or the
-    # client area will not match the rectangle the enforcer puts the window
-    # in and the picture would be letterboxed.
+    # the primary monitor; and the engine must render at the overscanned
+    # size, or the client area will not match the rectangle the enforcer
+    # puts the window in and the picture would be letterboxed. See README.md.
     $rect = Get-TargetRect $mon $prefs
     $wanted = @{
         fullScreen = 'false'
@@ -797,23 +819,10 @@ function Set-BootState {
         height     = [string]$rect.H
     }
 
-    $changed = @()
-    $out = New-Object System.Collections.ArrayList
-    foreach ($l in $lines) {
-        $replaced = $false
-        foreach ($k in $wanted.Keys) {
-            if ($l -like ($k + '=*')) {
-                $old = $l.Substring($k.Length + 1).Trim()
-                if ($old -ne $wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $wanted[$k]) }
-                [void]$out.Add(($k + '=' + $wanted[$k]))
-                $replaced = $true
-                break
-            }
-        }
-        if (-not $replaced) { [void]$out.Add($l) }
-    }
+    $result  = Update-OptionsKeys $lines $wanted
+    $changed = $result.Changed
 
-    [System.IO.File]::WriteAllLines($script:OptionsFile, $out.ToArray(),
+    [System.IO.File]::WriteAllLines($script:OptionsFile, $result.Lines,
         (New-Object System.Text.UTF8Encoding($false)))
 
     if ($changed.Count -eq 0) {
@@ -860,22 +869,9 @@ function Reset-BootState {
     }
 
     $lines = @(Get-Content -LiteralPath $script:OptionsFile)
-    $changed = @()
-    $out = New-Object System.Collections.ArrayList
-    foreach ($l in $lines) {
-        $replaced = $false
-        foreach ($k in $wanted.Keys) {
-            if ($l -like ($k + '=*')) {
-                $old = $l.Substring($k.Length + 1).Trim()
-                if ($old -ne $wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $wanted[$k]) }
-                [void]$out.Add(($k + '=' + $wanted[$k]))
-                $replaced = $true
-                break
-            }
-        }
-        if (-not $replaced) { [void]$out.Add($l) }
-    }
-    [System.IO.File]::WriteAllLines($script:OptionsFile, $out.ToArray(),
+    $result  = Update-OptionsKeys $lines $wanted
+    $changed = $result.Changed
+    [System.IO.File]::WriteAllLines($script:OptionsFile, $result.Lines,
         (New-Object System.Text.UTF8Encoding($false)))
 
     if ($changed.Count -eq 0) {

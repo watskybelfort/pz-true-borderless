@@ -12,7 +12,6 @@ TrueBorderless = TrueBorderless or {}
 local TB = TrueBorderless
 
 TB.VERSION = "1.1.0"
-TB.MODID   = "TrueBorderless"
 
 -- ------------------------------------------------------------------
 -- Files
