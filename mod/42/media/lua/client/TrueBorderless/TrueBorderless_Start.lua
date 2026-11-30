@@ -89,6 +89,11 @@ end
 --- Flip between "covering the monitor" and "whatever the player had".
 function TB.toggle()
     if TB.Display.applied then
+        -- Match the branch below: F10 changes the setting, not just the
+        -- pixels. Leaving enabled=true here meant the next re-assert (a save
+        -- loading, or going back to the menu) turned it straight back on.
+        TB.cfg.enabled = false
+        TB.savePrefs()
         TB.Display.restore()
     else
         if TB.cfg.mode == "off" then TB.cfg.mode = TB.defaults.mode end

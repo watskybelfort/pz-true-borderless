@@ -1065,8 +1065,19 @@ function Test-Seamless {
 
     $bl = ConvertTo-Bool $opts['borderless'] $false
     $prefs = Get-Prefs
-    if ($prefs.mode -eq 'native' -and -not $bl) {
-        Write-Host '    warn  borderless=false with mode=native; run -Mode Prepare' -ForegroundColor Yellow
+    if ($prefs.mode -eq 'native') {
+        if (-not $bl) {
+            Write-Host '    warn  borderless=false with mode=native; run -Mode Prepare' -ForegroundColor Yellow
+        } else {
+            Write-Host '    ok    borderless window' -ForegroundColor Green
+        }
+    } elseif ($bl -and $prefs.mode -ne 'off') {
+        # mode "true" needs borderless=false. With it on, the engine throws
+        # away width and height and rebuilds the window from the primary
+        # monitor, so the rectangle the enforcer expects never appears.
+        Write-Host '    FAIL  options.ini has borderless=true, which mode true cannot use' -ForegroundColor Red
+        Write-Host '          Run -Mode Prepare instead of ticking the game borderless box.' -ForegroundColor Red
+        $problems++
     } else {
         Write-Host '    ok    borderless window' -ForegroundColor Green
     }
@@ -1113,7 +1124,13 @@ function Show-Banner {
 }
 
 function Show-Monitors {
-    $mons = Publish-Monitors (Get-GameWindow)
+    # Status is documented as read-only, and it must be: publishing here
+    # would refresh the heartbeat the mod reads, so a one-shot diagnostic
+    # run just before playing would make the mod believe the enforcer is
+    # running and take mode "true" with nobody there to strip the frame.
+    param([switch] $NoPublish)
+    if ($NoPublish) { $mons = [TBNative]::GetMonitors() }
+    else            { $mons = Publish-Monitors (Get-GameWindow) }
     Write-Host '  Monitors (full bounds, taskbar included):' -ForegroundColor Cyan
     for ($i = 0; $i -lt $mons.Count; $i++) {
         $m = $mons[$i]
@@ -1121,12 +1138,14 @@ function Show-Monitors {
         if ($m.Primary) { $tag = '  (primary)' }
         Write-Host ("    {0}. {1,-14} {2,5}x{3,-5} at {4},{5}{6}" -f ($i + 1), $m.Name, $m.W, $m.H, $m.X, $m.Y, $tag)
     }
-    Write-Host ''
-    Write-Host ("  published to {0}" -f $script:MonitorsFile) -ForegroundColor DarkGray
+    if (-not $NoPublish) {
+        Write-Host ''
+        Write-Host ("  published to {0}" -f $script:MonitorsFile) -ForegroundColor DarkGray
+    }
 }
 
 function Show-Status {
-    Show-Monitors
+    Show-Monitors -NoPublish
     Write-Host ''
     $w = Get-GameWindow
     if (-not $w) {
@@ -1174,6 +1193,7 @@ function Start-Watch {
     $lastPublish = [DateTime]::MinValue
     $lastRequest = ''
     $wasEnabled  = $null
+    $mismatchShown = $false
 
     while ($true) {
         $w = Get-GameWindow
@@ -1197,6 +1217,7 @@ function Start-Watch {
 
         if (-not $announced) {
             $announced = $true
+            $mismatchShown = $false
             Write-Host ("  found the game window (pid {0}, class {1})" -f $w.Pid, $w.Class) -ForegroundColor Green
         }
 
@@ -1233,7 +1254,16 @@ function Start-Watch {
             if ($mon -and -not (Test-AlreadyBorderless $w $mon $prefs)) {
                 # Only act when the window actually drifted. In the steady
                 # state this loop is two user32 calls and nothing else.
-                [void](Set-Borderless $w $mon $prefs)
+                #
+                # When the client size cannot be matched, Set-Borderless
+                # explains why and returns false. Repeating that every 750 ms
+                # fills the window in seconds, so say it once and stay quiet
+                # until it actually succeeds.
+                if (Set-Borderless $w $mon $prefs -Quiet:$mismatchShown) {
+                    $mismatchShown = $false
+                } else {
+                    $mismatchShown = $true
+                }
             }
         }
         elseif ($null -ne $wasEnabled -and $wasEnabled) {
