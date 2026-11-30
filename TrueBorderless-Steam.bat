@@ -32,6 +32,13 @@ setlocal
 
 set "HERE=%~dp0"
 
+rem Run by hand, %* is empty and there is nothing to launch - but the setup
+rem steps below used to run anyway: options.ini rewritten, a watcher left
+rem waiting for a game nobody started, and then the console closed. From the
+rem outside that is indistinguishable from a broken download, so stop here
+rem and say what this file is for.
+if "%~1"=="" goto noargs
+
 rem %~dp1 is the folder of the first argument, i.e. the game executable
 rem Steam just substituted into %command%. That makes the install path a
 rem known fact rather than something the helper has to go looking for.
@@ -40,6 +47,12 @@ rem It arrives with a trailing backslash, and "C:\some\path\" would escape
 rem the closing quote and corrupt the whole command line, so drop it.
 set "GAMEDIR=%~dp1"
 if defined GAMEDIR if "%GAMEDIR:~-1%"=="\" set "GAMEDIR=%GAMEDIR:~0,-1%"
+
+rem A stale launch option on a machine where the game has moved still names a
+rem folder. Touching options.ini and the registry for a game that is not
+rem there helps nobody, and the classpath error it would otherwise reach is
+rem about a jar file, not about this path.
+if defined GAMEDIR if not exist "%GAMEDIR%\" goto nogamedir
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%TrueBorderless.ps1" -Mode Seamless -GamePath "%GAMEDIR%"
 
@@ -63,3 +76,44 @@ rem arguments. Running it plain launches it and blocks until it exits.
 if defined GAMEDIR if exist "%GAMEDIR%" popd
 
 endlocal
+rem Keep the status of the last real command (%* or popd) but stop here, so a
+rem normal launch never falls through into the message labels below.
+exit /b %errorlevel%
+
+rem ---------------------------------------------------------------------
+rem  The two ways this file gets started wrongly. Kept below the exit above
+rem  so a normal launch never falls through into them.
+rem ---------------------------------------------------------------------
+:noargs
+echo.
+echo  True Borderless - the Steam launch wrapper.
+echo.
+echo  Steam has to start this file, because it substitutes the game's own
+echo  command line into it. Started by hand there is nothing to launch, so
+echo  nothing happened: this is not a crash and nothing was changed.
+echo.
+echo  Put the full path of this file in the game's Launch Options, quotes
+echo  and %%command%% included, exactly like this:
+echo.
+echo      "%HERE%TrueBorderless-Steam.bat" %%command%%
+echo.
+echo  README.md, "Install", has the steps with the screenshots.
+echo.
+pause
+exit /b 1
+
+:nogamedir
+echo.
+echo  Steam started this wrapper with a game folder that does not exist:
+echo.
+echo      %GAMEDIR%
+echo.
+echo  Project Zomboid has been moved or uninstalled, or the launch option
+echo  still points at an old copy. Fix that in Steam: Properties ^>
+echo  Installed Files ^> Browse, then the Launch Options. Nothing was
+echo  changed here, so there is nothing to undo.
+echo.
+rem Ten seconds, because Steam is waiting on this window: long enough to
+rem read, short enough not to look like a hang.
+timeout /t 10 /nobreak >nul 2>&1
+exit /b 1

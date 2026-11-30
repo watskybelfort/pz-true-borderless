@@ -58,10 +58,18 @@ param(
 
     # How often the watcher re-checks the window. 750 ms is far below human
     # perception for a window fix and is a few microseconds of work.
+    # Bounded because 0 or a negative value used to reach Start-Sleep from
+    # inside the loop instead: either a spin that eats a core, or a
+    # parameter error and a stack trace that never named this switch.
+    [ValidateRange(25, 60000)]
     [int] $IntervalMs = 750,
 
     # Seconds to keep waiting for the game to appear before giving up.
-    # 0 waits forever, which is what the launcher wants.
+    # 0 waits forever, which is what the launcher wants. A negative value
+    # put the deadline in the past, so the watcher announced it had given up
+    # before it looked once. A day is not a wait, it is a launch that never
+    # happened.
+    [ValidateRange(0, 86400)]
     [int] $WaitSeconds = 0,
 
     # Act even when the client area does not match the target monitor.
@@ -349,6 +357,30 @@ function ConvertTo-Bool {
     return $Default
 }
 
+# A value that comes from a file a player edits by hand has to survive a
+# typo. Both halves already fall back to a default for one they cannot read;
+# this only makes the fallback audible, and exactly once per run. The watcher
+# calls Get-Prefs every 750 ms, so writing at the point of use turned one bad
+# value into a wall of identical lines instead of a message you can read.
+$script:Warned = @{}
+function Write-FallbackNote {
+    param([string] $Key, [string] $Message)
+    if ($script:Warned.ContainsKey($Key)) { return }
+    $script:Warned[$Key] = $true
+    Write-Host ('  ! ' + $Message) -ForegroundColor Yellow
+}
+
+# A monitor setting that names no screen. Shared by the boot-state rewrite
+# and the watcher so both say the same thing about the same value.
+function Write-BadMonitorNote {
+    param([string] $Want, [int] $Count)
+    Write-FallbackNote ('monitor:' + $Want) ("TrueBorderless.ini has monitor='{0}', which is not one of the {1} connected screen(s); using the primary. -Mode Monitors lists them." -f $Want, $Count)
+}
+
+# The three modes the mod itself recognises. Anything else is a typo, not a
+# fourth mode, so it must not be allowed to mean one thing to each half.
+$script:ValidModes = @('true', 'native', 'off')
+
 # First run: put a settings file on disk so both halves read the same value.
 #
 # The mod and this script share Zomboid\Lua\TrueBorderless.ini, and when it is
@@ -435,6 +467,16 @@ function Get-Prefs {
         if ($req['monitor']) { $p.monitor = [string]$req['monitor'] }
         $p.topmost = ConvertTo-Bool $req['topmost'] $p.topmost
     }
+    # Checked once, after both files have had their say, because either can
+    # carry the value. The mod falls back to its own default for a mode it does
+    # not know, while this script used to keep the mystery value and then
+    # behave as if it were "true" - every test elsewhere is "is it native?" or
+    # "is it off?" - so mode=ture left the two halves acting on one file in two
+    # different display states. Fall back the way the mod does, and say so.
+    if ($script:ValidModes -notcontains $p.mode) {
+        Write-FallbackNote ('mode:' + [string]$p.mode) ("mode '{0}' is not one of true, native, off; using 'native'. Check TrueBorderless.ini." -f $p.mode)
+        $p.mode = 'native'
+    }
     return $p
 }
 
@@ -495,7 +537,7 @@ function Get-TargetMonitor {
             if ($idx -ge 1 -and $idx -le $mons.Count) { return $mons[$idx - 1] }
         }
         foreach ($m in $mons) { if ($m.Name -eq $want) { return $m } }
-        Write-Host ("  ! monitor '{0}' not found, using primary" -f $want) -ForegroundColor Yellow
+        Write-BadMonitorNote $want $mons.Count
     }
 
     foreach ($m in $mons) { if ($m.Primary) { return $m } }
@@ -772,7 +814,14 @@ function Set-BootState {
         $idx = 0
         if ([int]::TryParse($want, [ref]$idx) -and $idx -ge 1 -and $idx -le $mons.Count) {
             $mon = $mons[$idx - 1]
+        } else {
+            # The same lookup the watcher does. Stopping at the index meant a
+            # device name worked while watching but was ignored here, so
+            # options.ini was prepared for one screen and the frame stripped
+            # against another.
+            foreach ($m in $mons) { if ($m.Name -eq $want) { $mon = $m; break } }
         }
+        if (-not $mon) { Write-BadMonitorNote $want $mons.Count }
     }
     if (-not $mon) {
         # "auto" means "the monitor the window is on", and there is no
@@ -993,6 +1042,14 @@ function Set-Seamless {
 
     $exes = Get-GameExecutables
     if ($exes.Count -eq 0) {
+        if ($GamePath) {
+            # "Point at it by hand" is worse than useless to someone who just
+            # did: the only thing wrong is the path they gave, so name it.
+            Write-Host ("  ! no ProjectZomboid64.exe in {0}" -f $GamePath) -ForegroundColor Yellow
+            Write-Host '    -GamePath wants the folder that holds ProjectZomboid64.exe,' -ForegroundColor DarkGray
+            Write-Host '    normally ...\steamapps\common\ProjectZomboid' -ForegroundColor DarkGray
+            return $false
+        }
         Write-Host '  ! could not find the Project Zomboid install folder.' -ForegroundColor Yellow
         Write-Host '    Point at it by hand, e.g.' -ForegroundColor DarkGray
         Write-Host '      -GamePath "D:\SteamLibrary\steamapps\common\ProjectZomboid"' -ForegroundColor DarkGray
@@ -1116,6 +1173,14 @@ function Show-Banner {
     Write-Host ''
     Write-Host '  TrueBorderless - real borderless fullscreen for Project Zomboid B42' -ForegroundColor Cyan
     Write-Host ("  dpi awareness: {0}   zomboid folder: {1}" -f $script:DpiMode, $ZomboidPath) -ForegroundColor DarkGray
+    if ($ZomboidPath -and -not (Test-Path -LiteralPath $ZomboidPath)) {
+        # A typo in -ZomboidPath used to be invisible: the settings went into
+        # a folder created on the spot, which the game never reads.
+        Write-Host '  ! that Zomboid folder does not exist.' -ForegroundColor Yellow
+        Write-Host '    Project Zomboid creates it the first time it runs. If the game' -ForegroundColor DarkGray
+        Write-Host '    belongs to another Windows user, pass that user''s folder with' -ForegroundColor DarkGray
+        Write-Host '    -ZomboidPath; otherwise the settings written here are never read.' -ForegroundColor DarkGray
+    }
     Write-Host ''
 }
 
