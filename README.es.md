@@ -145,7 +145,7 @@ Colocar una ventana en `-1, -1` y darle un tamaño que pase del borde significa 
 acceso a ninguna de las dos, y ningún mod puede añadírselo. Así que ese trabajo — y
 solo ese — vive en un script fuera del juego.
 
-El desarrollo técnico completo, incluidos los cuatro fallos distintos del borderless de
+El desarrollo técnico completo, incluidos los cinco fallos distintos del borderless de
 vanilla y cómo se encontraron, está en [docs/how-it-works.md](docs/how-it-works.md).
 
 ---
@@ -209,13 +209,53 @@ True Borderless** escribe en ese mismo archivo.
 
 | Ajuste | Por defecto | Qué hace |
 |---|---|---|
-| `mode` | `true` | `true` = el ayudante controla la ventana (alt-tab seamless, funciona en cualquier monitor). `native` = solo el borderless del motor, sin ayudante. `off` = no tocar la pantalla. |
-| `overscan` | `1` | Píxeles que la ventana sobresale por cada lado. Este es el truco entero. `0` lo desactiva. |
-| `monitor` | `auto` | `auto`, `primary`, o el número de un monitor. |
+| `enabled` | `true` | Interruptor general. `false` te devuelve tu configuración de pantalla; es lo que escribe F10. |
+| `mode` | `true` * | `true` = el ayudante controla la ventana (alt-tab seamless, funciona en cualquier monitor). `native` = solo el borderless del motor, sin ayudante. `off` = no tocar la pantalla. |
+| `overscan` | `1` | Píxeles que la ventana sobresale por cada lado, en `mode=true`. Este es el truco entero. `0` lo desactiva; por encima de `16` se recorta a `16`. |
+| `monitor` | `auto` | `auto`, `primary`, el número de un monitor, o el nombre de un dispositivo como `\\.\DISPLAY2`. |
 | `topmost` | `false` | Mantener la ventana por encima de todo. |
+| `reassertOnFocus` | `true` | Volver a aplicarlo cuando la ventana recupera el foco, por si algo le ha devuelto el marco. |
+| `logLevel` | `2` | `0` apagado, `1` avisos, `2` normal, `3` depuración. |
+
+\* El mod por su cuenta usa `native` por defecto, porque es lo único que puede hacer Lua
+sin el ayudante. El ayudante escribe `true` en el archivo en su primer arranque, así que
+después de la instalación de arriba estás en modo `true`, el que da el alt-tab seamless.
 
 **F10** lo activa y lo desactiva dentro del juego. Se puede reasignar en
 **Opciones → Controles**.
+
+---
+
+## Trabajar en este repositorio
+
+No hay que compilar nada ni instalar nada. Dos mitades, dos lenguajes:
+
+```
+TrueBorderless.ps1         el ayudante — PowerShell 5.1, solo Windows
+TrueBorderless-Steam.bat   lo que llama la opción de lanzamiento de Steam
+mod/42/                    el mod de la Workshop — Lua
+tests/lua/run.lua          la suite de pruebas
+docs/                      cómo funciona, y solución de problemas
+extras/                    el remedio de MPO, apartado a propósito
+```
+
+El mod tiene que quedarse dentro de la carpeta `42/`. Build 42 ignora en silencio el
+formato plano antiguo — no aparece en Mods, no se lee su Lua, no se escribe nada en el
+log — así que un `mod.info` mal colocado parece exactamente un mod roto. El formato y
+las reglas de subida a la Workshop están en [docs/how-it-works.md](docs/how-it-works.md).
+
+La parte Lua tiene pruebas que no necesitan el juego, ni Windows, ni el ayudante
+corriendo; las funciones del motor están simuladas:
+
+```powershell
+lua tests/lua/run.lua
+```
+
+Doce comprobaciones sobre lectura y límites de los ajustes, elección de monitor, el
+latido del ayudante, el estado que guarda la tecla F10 y los valores con los que arranca
+el panel de opciones. Código de salida 0 = todo en verde. La parte PowerShell no tiene
+pruebas: las que valdrían la pena necesitan una ventana real y `user32.dll`. Más en
+[tests/README.md](tests/README.md).
 
 ---
 

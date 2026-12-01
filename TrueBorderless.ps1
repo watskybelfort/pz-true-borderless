@@ -58,10 +58,18 @@ param(
 
     # How often the watcher re-checks the window. 750 ms is far below human
     # perception for a window fix and is a few microseconds of work.
+    # Bounded because 0 or a negative value used to reach Start-Sleep from
+    # inside the loop instead: either a spin that eats a core, or a
+    # parameter error and a stack trace that never named this switch.
+    [ValidateRange(25, 60000)]
     [int] $IntervalMs = 750,
 
     # Seconds to keep waiting for the game to appear before giving up.
-    # 0 waits forever, which is what the launcher wants.
+    # 0 waits forever, which is what the launcher wants. A negative value
+    # put the deadline in the past, so the watcher announced it had given up
+    # before it looked once. A day is not a wait, it is a launch that never
+    # happened.
+    [ValidateRange(0, 86400)]
     [int] $WaitSeconds = 0,
 
     # Act even when the client area does not match the target monitor.
@@ -104,11 +112,9 @@ public static class TBNative
     public const long WS_EX_WINDOWEDGE    = 0x00000100L;
     public const long WS_EX_STATICEDGE    = 0x00020000L;
 
-    public const uint SWP_NOACTIVATE     = 0x0010;
     public const uint SWP_FRAMECHANGED   = 0x0020;
     public const uint SWP_SHOWWINDOW     = 0x0040;
     public const uint SWP_NOOWNERZORDER  = 0x0200;
-    public const uint SWP_NOZORDER       = 0x0004;
 
     public const int SW_RESTORE = 9;
 
@@ -351,6 +357,30 @@ function ConvertTo-Bool {
     return $Default
 }
 
+# A value that comes from a file a player edits by hand has to survive a
+# typo. Both halves already fall back to a default for one they cannot read;
+# this only makes the fallback audible, and exactly once per run. The watcher
+# calls Get-Prefs every 750 ms, so writing at the point of use turned one bad
+# value into a wall of identical lines instead of a message you can read.
+$script:Warned = @{}
+function Write-FallbackNote {
+    param([string] $Key, [string] $Message)
+    if ($script:Warned.ContainsKey($Key)) { return }
+    $script:Warned[$Key] = $true
+    Write-Host ('  ! ' + $Message) -ForegroundColor Yellow
+}
+
+# A monitor setting that names no screen. Shared by the boot-state rewrite
+# and the watcher so both say the same thing about the same value.
+function Write-BadMonitorNote {
+    param([string] $Want, [int] $Count)
+    Write-FallbackNote ('monitor:' + $Want) ("TrueBorderless.ini has monitor='{0}', which is not one of the {1} connected screen(s); using the primary. -Mode Monitors lists them." -f $Want, $Count)
+}
+
+# The three modes the mod itself recognises. Anything else is a typo, not a
+# fourth mode, so it must not be allowed to mean one thing to each half.
+$script:ValidModes = @('true', 'native', 'off')
+
 # First run: put a settings file on disk so both halves read the same value.
 #
 # The mod and this script share Zomboid\Lua\TrueBorderless.ini, and when it is
@@ -422,18 +452,30 @@ function Get-Prefs {
     # the timestamp check a stale request file keeps overriding the settings
     # file forever, so editing the settings appears to do nothing.
     $req = $null
-    if ((Test-Path -LiteralPath $script:RequestFile) -and (Test-Path -LiteralPath $script:PrefsFile)) {
-        $rt = (Get-Item -LiteralPath $script:RequestFile).LastWriteTimeUtc
-        $pt = (Get-Item -LiteralPath $script:PrefsFile).LastWriteTimeUtc
-        if ($rt -ge $pt) { $req = Read-Ini $script:RequestFile }
-    } elseif (Test-Path -LiteralPath $script:RequestFile) {
-        $req = Read-Ini $script:RequestFile
+    if (Test-Path -LiteralPath $script:RequestFile) {
+        $fresh = $true
+        if (Test-Path -LiteralPath $script:PrefsFile) {
+            $rt = (Get-Item -LiteralPath $script:RequestFile).LastWriteTimeUtc
+            $pt = (Get-Item -LiteralPath $script:PrefsFile).LastWriteTimeUtc
+            $fresh = ($rt -ge $pt)
+        }
+        if ($fresh) { $req = Read-Ini $script:RequestFile }
     }
     if ($req -and $req['want']) {
         if (([string]$req['want']).ToLowerInvariant() -eq 'off') { $p.enabled = $false }
         if ($req['mode'])    { $p.mode    = ([string]$req['mode']).ToLowerInvariant() }
         if ($req['monitor']) { $p.monitor = [string]$req['monitor'] }
         $p.topmost = ConvertTo-Bool $req['topmost'] $p.topmost
+    }
+    # Checked once, after both files have had their say, because either can
+    # carry the value. The mod falls back to its own default for a mode it does
+    # not know, while this script used to keep the mystery value and then
+    # behave as if it were "true" - every test elsewhere is "is it native?" or
+    # "is it off?" - so mode=ture left the two halves acting on one file in two
+    # different display states. Fall back the way the mod does, and say so.
+    if ($script:ValidModes -notcontains $p.mode) {
+        Write-FallbackNote ('mode:' + [string]$p.mode) ("mode '{0}' is not one of true, native, off; using 'native'. Check TrueBorderless.ini." -f $p.mode)
+        $p.mode = 'native'
     }
     return $p
 }
@@ -495,7 +537,7 @@ function Get-TargetMonitor {
             if ($idx -ge 1 -and $idx -le $mons.Count) { return $mons[$idx - 1] }
         }
         foreach ($m in $mons) { if ($m.Name -eq $want) { return $m } }
-        Write-Host ("  ! monitor '{0}' not found, using primary" -f $want) -ForegroundColor Yellow
+        Write-BadMonitorNote $want $mons.Count
     }
 
     foreach ($m in $mons) { if ($m.Primary) { return $m } }
@@ -724,6 +766,29 @@ function Get-OptionsValue {
     return $null
 }
 
+# Rewrite just the keys we own in options.ini's lines, leaving every other
+# line untouched. Prepare and Revert differ only in where the wanted values
+# come from, so the replacement itself lives in one place.
+function Update-OptionsKeys {
+    param([string[]] $Lines, [hashtable] $Wanted)
+    $changed = @()
+    $out = New-Object System.Collections.ArrayList
+    foreach ($l in $Lines) {
+        $replaced = $false
+        foreach ($k in $Wanted.Keys) {
+            if ($l -like ($k + '=*')) {
+                $old = $l.Substring($k.Length + 1).Trim()
+                if ($old -ne $Wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $Wanted[$k]) }
+                [void]$out.Add(($k + '=' + $Wanted[$k]))
+                $replaced = $true
+                break
+            }
+        }
+        if (-not $replaced) { [void]$out.Add($l) }
+    }
+    return [pscustomobject]@{ Changed = $changed; Lines = $out.ToArray() }
+}
+
 function Set-BootState {
     # PZ rewrites options.ini when it exits, so editing it under a running
     # game is pointless at best and destructive at worst.
@@ -749,7 +814,14 @@ function Set-BootState {
         $idx = 0
         if ([int]::TryParse($want, [ref]$idx) -and $idx -ge 1 -and $idx -le $mons.Count) {
             $mon = $mons[$idx - 1]
+        } else {
+            # The same lookup the watcher does. Stopping at the index meant a
+            # device name worked while watching but was ignored here, so
+            # options.ini was prepared for one screen and the frame stripped
+            # against another.
+            foreach ($m in $mons) { if ($m.Name -eq $want) { $mon = $m; break } }
         }
+        if (-not $mon) { Write-BadMonitorNote $want $mons.Count }
     }
     if (-not $mon) {
         # "auto" means "the monitor the window is on", and there is no
@@ -785,10 +857,9 @@ function Set-BootState {
 
     # In mode "true" the borderless flag must be OFF, or the engine throws
     # away the resolution we are setting here and rebuilds the window from
-    # the primary monitor. See README-TrueBorderless.md.
-    # In mode "true" the engine must render at the overscanned size, or the
-    # client area will not match the rectangle the enforcer puts the window
-    # in and the picture would be letterboxed.
+    # the primary monitor; and the engine must render at the overscanned
+    # size, or the client area will not match the rectangle the enforcer
+    # puts the window in and the picture would be letterboxed. See README.md.
     $rect = Get-TargetRect $mon $prefs
     $wanted = @{
         fullScreen = 'false'
@@ -797,23 +868,10 @@ function Set-BootState {
         height     = [string]$rect.H
     }
 
-    $changed = @()
-    $out = New-Object System.Collections.ArrayList
-    foreach ($l in $lines) {
-        $replaced = $false
-        foreach ($k in $wanted.Keys) {
-            if ($l -like ($k + '=*')) {
-                $old = $l.Substring($k.Length + 1).Trim()
-                if ($old -ne $wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $wanted[$k]) }
-                [void]$out.Add(($k + '=' + $wanted[$k]))
-                $replaced = $true
-                break
-            }
-        }
-        if (-not $replaced) { [void]$out.Add($l) }
-    }
+    $result  = Update-OptionsKeys $lines $wanted
+    $changed = $result.Changed
 
-    [System.IO.File]::WriteAllLines($script:OptionsFile, $out.ToArray(),
+    [System.IO.File]::WriteAllLines($script:OptionsFile, $result.Lines,
         (New-Object System.Text.UTF8Encoding($false)))
 
     if ($changed.Count -eq 0) {
@@ -860,22 +918,9 @@ function Reset-BootState {
     }
 
     $lines = @(Get-Content -LiteralPath $script:OptionsFile)
-    $changed = @()
-    $out = New-Object System.Collections.ArrayList
-    foreach ($l in $lines) {
-        $replaced = $false
-        foreach ($k in $wanted.Keys) {
-            if ($l -like ($k + '=*')) {
-                $old = $l.Substring($k.Length + 1).Trim()
-                if ($old -ne $wanted[$k]) { $changed += ('{0}: {1} -> {2}' -f $k, $old, $wanted[$k]) }
-                [void]$out.Add(($k + '=' + $wanted[$k]))
-                $replaced = $true
-                break
-            }
-        }
-        if (-not $replaced) { [void]$out.Add($l) }
-    }
-    [System.IO.File]::WriteAllLines($script:OptionsFile, $out.ToArray(),
+    $result  = Update-OptionsKeys $lines $wanted
+    $changed = $result.Changed
+    [System.IO.File]::WriteAllLines($script:OptionsFile, $result.Lines,
         (New-Object System.Text.UTF8Encoding($false)))
 
     if ($changed.Count -eq 0) {
@@ -997,6 +1042,14 @@ function Set-Seamless {
 
     $exes = Get-GameExecutables
     if ($exes.Count -eq 0) {
+        if ($GamePath) {
+            # "Point at it by hand" is worse than useless to someone who just
+            # did: the only thing wrong is the path they gave, so name it.
+            Write-Host ("  ! no ProjectZomboid64.exe in {0}" -f $GamePath) -ForegroundColor Yellow
+            Write-Host '    -GamePath wants the folder that holds ProjectZomboid64.exe,' -ForegroundColor DarkGray
+            Write-Host '    normally ...\steamapps\common\ProjectZomboid' -ForegroundColor DarkGray
+            return $false
+        }
         Write-Host '  ! could not find the Project Zomboid install folder.' -ForegroundColor Yellow
         Write-Host '    Point at it by hand, e.g.' -ForegroundColor DarkGray
         Write-Host '      -GamePath "D:\SteamLibrary\steamapps\common\ProjectZomboid"' -ForegroundColor DarkGray
@@ -1065,8 +1118,19 @@ function Test-Seamless {
 
     $bl = ConvertTo-Bool $opts['borderless'] $false
     $prefs = Get-Prefs
-    if ($prefs.mode -eq 'native' -and -not $bl) {
-        Write-Host '    warn  borderless=false with mode=native; run -Mode Prepare' -ForegroundColor Yellow
+    if ($prefs.mode -eq 'native') {
+        if (-not $bl) {
+            Write-Host '    warn  borderless=false with mode=native; run -Mode Prepare' -ForegroundColor Yellow
+        } else {
+            Write-Host '    ok    borderless window' -ForegroundColor Green
+        }
+    } elseif ($bl -and $prefs.mode -ne 'off') {
+        # mode "true" needs borderless=false. With it on, the engine throws
+        # away width and height and rebuilds the window from the primary
+        # monitor, so the rectangle the enforcer expects never appears.
+        Write-Host '    FAIL  options.ini has borderless=true, which mode true cannot use' -ForegroundColor Red
+        Write-Host '          Run -Mode Prepare instead of ticking the game borderless box.' -ForegroundColor Red
+        $problems++
     } else {
         Write-Host '    ok    borderless window' -ForegroundColor Green
     }
@@ -1109,11 +1173,25 @@ function Show-Banner {
     Write-Host ''
     Write-Host '  TrueBorderless - real borderless fullscreen for Project Zomboid B42' -ForegroundColor Cyan
     Write-Host ("  dpi awareness: {0}   zomboid folder: {1}" -f $script:DpiMode, $ZomboidPath) -ForegroundColor DarkGray
+    if ($ZomboidPath -and -not (Test-Path -LiteralPath $ZomboidPath)) {
+        # A typo in -ZomboidPath used to be invisible: the settings went into
+        # a folder created on the spot, which the game never reads.
+        Write-Host '  ! that Zomboid folder does not exist.' -ForegroundColor Yellow
+        Write-Host '    Project Zomboid creates it the first time it runs. If the game' -ForegroundColor DarkGray
+        Write-Host '    belongs to another Windows user, pass that user''s folder with' -ForegroundColor DarkGray
+        Write-Host '    -ZomboidPath; otherwise the settings written here are never read.' -ForegroundColor DarkGray
+    }
     Write-Host ''
 }
 
 function Show-Monitors {
-    $mons = Publish-Monitors (Get-GameWindow)
+    # Status is documented as read-only, and it must be: publishing here
+    # would refresh the heartbeat the mod reads, so a one-shot diagnostic
+    # run just before playing would make the mod believe the enforcer is
+    # running and take mode "true" with nobody there to strip the frame.
+    param([switch] $NoPublish)
+    if ($NoPublish) { $mons = [TBNative]::GetMonitors() }
+    else            { $mons = Publish-Monitors (Get-GameWindow) }
     Write-Host '  Monitors (full bounds, taskbar included):' -ForegroundColor Cyan
     for ($i = 0; $i -lt $mons.Count; $i++) {
         $m = $mons[$i]
@@ -1121,12 +1199,14 @@ function Show-Monitors {
         if ($m.Primary) { $tag = '  (primary)' }
         Write-Host ("    {0}. {1,-14} {2,5}x{3,-5} at {4},{5}{6}" -f ($i + 1), $m.Name, $m.W, $m.H, $m.X, $m.Y, $tag)
     }
-    Write-Host ''
-    Write-Host ("  published to {0}" -f $script:MonitorsFile) -ForegroundColor DarkGray
+    if (-not $NoPublish) {
+        Write-Host ''
+        Write-Host ("  published to {0}" -f $script:MonitorsFile) -ForegroundColor DarkGray
+    }
 }
 
 function Show-Status {
-    Show-Monitors
+    Show-Monitors -NoPublish
     Write-Host ''
     $w = Get-GameWindow
     if (-not $w) {
@@ -1174,6 +1254,7 @@ function Start-Watch {
     $lastPublish = [DateTime]::MinValue
     $lastRequest = ''
     $wasEnabled  = $null
+    $mismatchShown = $false
 
     while ($true) {
         $w = Get-GameWindow
@@ -1197,6 +1278,7 @@ function Start-Watch {
 
         if (-not $announced) {
             $announced = $true
+            $mismatchShown = $false
             Write-Host ("  found the game window (pid {0}, class {1})" -f $w.Pid, $w.Class) -ForegroundColor Green
         }
 
@@ -1233,7 +1315,16 @@ function Start-Watch {
             if ($mon -and -not (Test-AlreadyBorderless $w $mon $prefs)) {
                 # Only act when the window actually drifted. In the steady
                 # state this loop is two user32 calls and nothing else.
-                [void](Set-Borderless $w $mon $prefs)
+                #
+                # When the client size cannot be matched, Set-Borderless
+                # explains why and returns false. Repeating that every 750 ms
+                # fills the window in seconds, so say it once and stay quiet
+                # until it actually succeeds.
+                if (Set-Borderless $w $mon $prefs -Quiet:$mismatchShown) {
+                    $mismatchShown = $false
+                } else {
+                    $mismatchShown = $true
+                }
             }
         }
         elseif ($null -ne $wasEnabled -and $wasEnabled) {

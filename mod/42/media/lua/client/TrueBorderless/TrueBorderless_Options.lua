@@ -62,7 +62,7 @@ local function build()
     o:addTitle("Real borderless fullscreen")
     o:addDescription("The vanilla borderless option builds the window from the primary monitor no matter which screen you are on, and never moves it when you only tick the box. This replaces it with a window that covers the target monitor exactly, including the taskbar, at no frame cost.")
 
-    o:addTickBox("enabled", "Enable True Borderless", TB.defaults.enabled,
+    o:addTickBox("enabled", "Enable True Borderless", TB.cfg.enabled,
         "Master switch. Off hands your original display settings back.")
 
     local mode = o:addComboBox("mode", "Mode",
@@ -82,10 +82,10 @@ local function build()
     o:addSeparator()
     o:addTitle("Behaviour")
 
-    o:addTickBox("topmost", "Keep above other windows", TB.defaults.topmost,
+    o:addTickBox("topmost", "Keep above other windows", TB.cfg.topmost,
         "Not needed to cover the taskbar, and it makes overlays and alt-tab feel sticky. Only turn this on if something keeps drawing over the game.")
 
-    o:addTickBox("reassertOnFocus", "Re-apply when the window regains focus", TB.defaults.reassertOnFocus,
+    o:addTickBox("reassertOnFocus", "Re-apply when the window regains focus", TB.cfg.reassertOnFocus,
         "Cheap insurance against anything that puts the frame back behind our back. Costs nothing while the window is untouched.")
 
     o:addSeparator()

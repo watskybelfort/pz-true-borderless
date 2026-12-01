@@ -57,6 +57,14 @@ TB.Display = D
 -- redundant one without reading back across the render thread.
 D.applied = nil
 
+--- Engine clock in milliseconds. Guarded because this file also runs at
+--- OnGameBoot, before some globals are guaranteed to exist.
+local function nowMs()
+    local ok, v = pcall(function() return getTimestampMs() end)
+    if ok then return v end
+    return nil
+end
+
 -- ------------------------------------------------------------------
 -- Reading the engine
 -- ------------------------------------------------------------------
@@ -133,7 +141,6 @@ function D.monitors()
     return {
         list    = list,
         current = TB.toInt(ini.current, 0),
-        stamp   = ini.ts,
     }
 end
 
@@ -248,8 +255,8 @@ function D.apply(force)
     -- Without this guard the OnGameStart and OnMainMenuEnter re-asserts
     -- fire a second, redundant mode change a moment after the first.
     if not force and D.lastApplyAt then
-        local ok, now = pcall(function() return getTimestampMs() end)
-        if ok and now and (now - D.lastApplyAt) < 5000 then
+        local now = nowMs()
+        if now and (now - D.lastApplyAt) < 5000 then
             TB.debug("apply suppressed, a change is still settling")
             return false, "settling"
         end
@@ -353,8 +360,7 @@ function D.apply(force)
         y       = target.y,
     }
 
-    local ok, now = pcall(function() return getTimestampMs() end)
-    D.lastApplyAt = (ok and now) or nil
+    D.lastApplyAt = nowMs()
 
     D.publishRequest("on", target)
 
@@ -441,8 +447,8 @@ end
 --- Wall clock in ms. Guarded because this file also runs at OnGameBoot,
 --- before some globals are guaranteed to exist.
 local function stamp()
-    local ok, v = pcall(function() return getTimestampMs() end)
-    if ok and v then return tostring(v) end
+    local v = nowMs()
+    if v then return tostring(v) end
     return "0"
 end
 
@@ -484,8 +490,8 @@ function D.enforcerSeen()
     local ts = tonumber(ini.ts)
     if not ts then return false, nil end
 
-    local ok, now = pcall(function() return getTimestampMs() end)
-    if not ok or not now then return false, ini.ts end
+    local now = nowMs()
+    if not now then return false, ini.ts end
 
     local age = now - ts
     return (age >= 0 and age < D.HEARTBEAT_MS), ini.ts

@@ -143,7 +143,7 @@ Positioning a window at `-1, -1` and sizing it past the screen edge means callin
 either, and no mod can add it. So that one job — and only that job — lives in a script
 outside the game.
 
-The full technical write-up, including the four separate bugs in vanilla's borderless
+The full technical write-up, including the five separate bugs in vanilla's borderless
 and how they were found, is in [docs/how-it-works.md](docs/how-it-works.md).
 
 ---
@@ -206,13 +206,52 @@ Options → True Borderless** writes to the same file.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `mode` | `true` | `true` = the helper owns the window (seamless alt-tab, works on any monitor). `native` = engine borderless only, no helper needed. `off` = leave the display alone. |
-| `overscan` | `1` | Pixels the window hangs off each edge. This is the whole trick. `0` disables it. |
-| `monitor` | `auto` | `auto`, `primary`, or a monitor number. |
+| `enabled` | `true` | Master switch. `false` hands your original display settings back; this is what F10 writes. |
+| `mode` | `true` * | `true` = the helper owns the window (seamless alt-tab, works on any monitor). `native` = engine borderless only, no helper needed. `off` = leave the display alone. |
+| `overscan` | `1` | Pixels the window hangs off each edge, used by `mode=true`. This is the whole trick. `0` disables it; anything above `16` is clamped to `16`. |
+| `monitor` | `auto` | `auto`, `primary`, a monitor number, or a device name such as `\\.\DISPLAY2`. |
 | `topmost` | `false` | Keep the window above everything else. |
+| `reassertOnFocus` | `true` | Re-apply when the window regains focus, in case something has put the frame back. |
+| `logLevel` | `2` | `0` off, `1` warnings, `2` normal, `3` debug. |
+
+\* The mod on its own defaults to `native`, because that is all Lua can do without the
+helper. The helper writes `true` into the file on its first run, so after the setup
+above you are in `true` mode — the one that gives the seamless alt-tab.
 
 **F10** toggles the whole thing on and off in-game. Rebind it under
 **Options → Key Bindings**.
+
+---
+
+## Working on this repo
+
+There is no build step and nothing to install. Two halves, two languages:
+
+```
+TrueBorderless.ps1         the helper — PowerShell 5.1, Windows only
+TrueBorderless-Steam.bat   what Steam's launch option calls
+mod/42/                    the Workshop mod — Lua
+tests/lua/run.lua          the test suite
+docs/                      how it works, and troubleshooting
+extras/                    the MPO workaround, deliberately fenced off
+```
+
+The mod has to stay inside the `42/` folder. Build 42 silently ignores the old flat
+layout — no Mods entry, no Lua parsed, no log line — so a misplaced `mod.info` looks
+exactly like a broken mod. The layout and the Workshop upload rules are in
+[docs/how-it-works.md](docs/how-it-works.md).
+
+The Lua side has tests that need no game, no Windows and no helper running; the engine
+globals are stubbed:
+
+```powershell
+lua tests/lua/run.lua
+```
+
+Twelve checks over settings parsing and clamping, monitor selection, the helper's
+heartbeat, the F10 toggle's saved state, and the options panel's starting values.
+Exit code 0 means green. The PowerShell half has no tests: the checks worth having
+need a real window and `user32.dll`. See [tests/README.md](tests/README.md).
 
 ---
 
